@@ -6,8 +6,18 @@ Design (speed-first, exact integers throughout):
   * One Dijkstra per distinct query source, grouped by source, with
     early stop as soon as every target of that source is settled.
   * CSR adjacency (two flat arrays) for a tight relaxation loop.
-  * A single dist list + version-stamp array, so per-source setup is
+  * A single dist list + version-stamp arrays, so per-source setup is
     O(reach), not O(N) -- critical for the many-sources test.
+  * Token-slice parsing: edges and queries are converted with
+    strided slices + map(int, ...) instead of indexing one flat int
+    list, and queries are grouped with setdefault in a single zip pass.
+  * Dial's algorithm (circular buckets) replaces the binary heap when
+    every edge weight is small (max weight <= 64 and max weight * N
+    <= 2,000,000, so the bucket scan stays bounded): bucket append/pop
+    is far cheaper than heap push/pop, which matters most on the
+    many-ties test (weights 0/1/2 plus a few shortcuts up to 64).
+    Stale bucket entries are skipped by comparing with dist[u]; the
+    heap path is used unchanged for all other graphs.
   * Fast byte-split integer parsing; single joined-string output.
   * No floats anywhere: exact Python ints (answers can exceed 2**53).
 
@@ -15,7 +25,6 @@ Input/output dirs are overridable only via MAKEFUN_INPUT_DIR /
 MAKEFUN_OUTPUT_DIR for local testing; in grading they default to
 /input and /output.
 """
-
 import os
 from heapq import heappop, heappush
 
@@ -27,28 +36,25 @@ def main():
     case_id = names[0][:-3]  # strip ".in"
     with open(os.path.join(in_dir, names[0]), "rb") as f:
         data = f.read().split()
-    nums = list(map(int, data))
-    del data
 
-    n = nums[0]
-    m = nums[1]
-    q = nums[2]
-
-    # Queries start at index 3 + 3*m; answers default -1 (unreachable).
+    n = int(data[0])
+    m = int(data[1])
+    q = int(data[2])
     ans = [-1] * q
-    qb = 3 + 3 * m
 
     if m == 0:
-        # No edges: only s == t is reachable, with distance 0.
+        qs = list(map(int, data[3::2]))
+        qt = list(map(int, data[4::2]))
         for i in range(q):
-            j = qb + 2 * i
-            if nums[j] == nums[j + 1]:
+            if qs[i] == qt[i]:
                 ans[i] = 0
     else:
-        # ---- Build CSR adjacency: off[u]..off[u+1] holds u's edges ----
+        us = list(map(int, data[3:3 + 3 * m:3]))
+        vs = list(map(int, data[4:4 + 3 * m:3]))
+        ws = list(map(int, data[5:5 + 3 * m:3]))
         deg = [0] * n
-        for i in range(m):
-            deg[nums[3 + 3 * i]] += 1
+        for u in us:
+            deg[u] += 1
         off = [0] * (n + 1)
         s = 0
         for u in range(n):
@@ -56,57 +62,87 @@ def main():
             off[u + 1] = s
         to = [0] * m
         wt = [0] * m
-        cur = off[:-1][:]  # write cursor per node
-        for i in range(m):
-            b = 3 + 3 * i
-            u = nums[b]
+        cur = off[:-1][:]
+        for u, v, w in zip(us, vs, ws):
             p = cur[u]
             cur[u] = p + 1
-            to[p] = nums[b + 1]
-            wt[p] = nums[b + 2]
-        del cur, deg
+            to[p] = v
+            wt[p] = w
+        del cur, deg, us, vs
+        max_w = max(ws)
+        del ws
 
-        # ---- Group queries by source; targets -> query indices ----
+        qs = list(map(int, data[3 + 3 * m::2]))
+        qt = list(map(int, data[4 + 3 * m::2]))
+        del data
+
         by_src = {}
-        for i in range(q):
-            j = qb + 2 * i
-            src = nums[j]
-            tgt = nums[j + 1]
-            d = by_src.get(src)
-            if d is None:
-                by_src[src] = {tgt: [i]}
-            else:
-                lst = d.get(tgt)
-                if lst is None:
-                    d[tgt] = [i]
-                else:
-                    lst.append(i)
-        del nums
+        for i, (src, tgt) in enumerate(zip(qs, qt)):
+            by_src.setdefault(src, {}).setdefault(tgt, []).append(i)
+        del qs, qt
 
         dist = [0] * n
         seen = [0] * n
+        tseen = [0] * n
         stamp = 0
         push = heappush
         pop = heappop
 
+        use_dial = max_w <= 64 and max_w * n <= 2000000
         for src, tgts in by_src.items():
             stamp += 1
             remaining = len(tgts)
+            for t in tgts:
+                tseen[t] = stamp
             dist[src] = 0
             seen[src] = stamp
+            if use_dial:
+                # Dial's algorithm: circular buckets, width max_w + 1.
+                # All labels in flight lie within [dcur, dcur + max_w].
+                nb = max_w + 1
+                buckets = [[] for _ in range(nb)]
+                buckets[0].append(src)
+                pending = 1
+                dcur = 0
+                while pending and remaining:
+                    b = buckets[dcur % nb]
+                    while b:
+                        u = b.pop()
+                        pending -= 1
+                        if dist[u] != dcur:
+                            continue  # stale entry
+                        if tseen[u] == stamp:
+                            for i in tgts[u]:
+                                ans[i] = dcur
+                            remaining -= 1
+                            if remaining == 0:
+                                break
+                        for e in range(off[u], off[u + 1]):
+                            v = to[e]
+                            nd = dcur + wt[e]
+                            if seen[v] != stamp or nd < dist[v]:
+                                dist[v] = nd
+                                seen[v] = stamp
+                                buckets[nd % nb].append(v)
+                                pending += 1
+                    if remaining == 0:
+                        break
+                    if pending:
+                        dcur += 1
+                        while not buckets[dcur % nb]:
+                            dcur += 1
+                continue
             heap = [(0, src)]
             while heap:
                 d, u = pop(heap)
                 if d != dist[u]:
                     continue  # stale heap entry
-                lst = tgts.get(u)
-                if lst is not None:
-                    for i in lst:
+                if tseen[u] == stamp:
+                    for i in tgts[u]:
                         ans[i] = d
                     remaining -= 1
                     if remaining == 0:
                         break
-                # Relax u's outgoing edges.
                 du = d
                 for e in range(off[u], off[u + 1]):
                     v = to[e]
